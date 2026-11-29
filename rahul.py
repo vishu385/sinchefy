@@ -28,20 +28,25 @@ from telegram.ext import (
 )
 
 # ─── GLOBAL CONFIG ────────────────────────────────────────────────────────────
-BOT_TOKEN          = "9185390581:AAEEZjhWFs6gSAf6OYdnooxmg55ZeyN0yf0"
+BOT_TOKEN          = "9091255560:AAHoUyBg_HmaRpOi5uDUm5EgAAv-1tx8gbk"
 TWOCAPTCHA_KEY     = "98730eee20f06e46fb9c9501c0f63de3"
 CAPMONSTER_KEY     = "252d26181906e0d3a59acd795120e770"
 RECAPTCHA_SITE_KEY = "6LfSp-QZAAAAAE8zqBp7wjg1mrvwwZE8fNddtdaJ"
 RECAPTCHA_URL      = "https://app2.simpletexting.com/auth"
 BASE_URL           = "https://app2.simpletexting.com"
 
+# DataImpulse Residential Proxy (auto unique sticky IP per user/account)
+PROXY_HOST         = "gw.dataimpulse.com"
+PROXY_PORT         = 823
+PROXY_USER         = "734a2a55f1221e4c3527"
+PROXY_PASS         = "6abbf76a6128772e"
+
 # Default per-user resend settings (each user can override via /settings)
 DEFAULT_RESEND_COUNT = 14
 DEFAULT_RESEND_WAIT  = 60   # seconds
 
-# Thread pool — enough threads so 10 concurrent users never block each other
-# (login captcha ~20s + http calls: 40 threads is plenty)
-EXECUTOR = ThreadPoolExecutor(max_workers=40)
+# Thread pool — enough threads so 10+ concurrent users never block each other
+EXECUTOR = ThreadPoolExecutor(max_workers=100)
 
 # ─── STATES ───────────────────────────────────────────────────────────────────
 STATE_IDLE            = "idle"
@@ -50,13 +55,76 @@ STATE_AWAIT_PASSWORD  = "await_password"
 STATE_AWAIT_NUMBERS   = "await_numbers"
 STATE_AWAIT_RC        = "await_rc"     # awaiting RESEND_COUNT input
 STATE_AWAIT_RW        = "await_rw"     # awaiting RESEND_WAIT input
+STATE_AWAIT_PROXY     = "await_proxy"  # awaiting custom proxy / IP input
 
 # ─── SESSION STORE ─────────────────────────────────────────────────────────────
 user_sessions: dict = {}
 
 
+def _build_dataimpulse_url(sessid: str) -> str:
+    return f"http://{PROXY_USER}__sessid.{sessid}:{PROXY_PASS}@{PROXY_HOST}:{PROXY_PORT}"
+
+
+def _apply_proxy(sd: dict) -> None:
+    url = sd.get("proxy_url")
+    if url:
+        sd["session"].proxies.update({"http": url, "https": url})
+    else:
+        sd["session"].proxies.clear()
+
+
+def _parse_proxy_input(raw: str) -> tuple[str | None, str, str]:
+    """
+    Parse user proxy input into (proxy_url, mode, label).
+    Supports:
+      - off / none / direct
+      - http(s)://user:pass@host:port  or  socks5://...
+      - host:port:user:pass
+      - user:pass@host:port
+      - host:port
+      - <tag>  (uses DataImpulse with __sessid.<tag>)
+    """
+    s = raw.strip()
+    low = s.lower()
+    if low in ("off", "none", "direct", "disable"):
+        return None, "off", "Direct (No Proxy)"
+
+    if "://" in s:
+        return s, "custom", s.split("@")[-1]
+
+    if "@" in s:
+        url = f"http://{s}"
+        return url, "custom", s.split("@")[-1]
+
+    parts = s.split(":")
+    if len(parts) == 4:
+        host, port, user, pwd = parts
+        url = f"http://{user}:{pwd}@{host}:{port}"
+        return url, "custom", f"{host}:{port} ({user})"
+    if len(parts) == 2 and parts[1].isdigit():
+        url = f"http://{s}"
+        return url, "custom", s
+
+    # Treat as DataImpulse sticky session tag
+    tag = "".join(c for c in s if c.isalnum() or c in ("_", "-")) or uuid.uuid4().hex[:8]
+    return _build_dataimpulse_url(tag), "auto", f"DataImpulse [{tag}]"
+
+
+def _check_proxy_ip(sd: dict) -> str:
+    try:
+        r = sd["session"].get("https://api.ipify.org?format=json", timeout=12)
+        if r.status_code == 200:
+            ip = r.json().get("ip", "unknown")
+            sd["proxy_ip"] = ip
+            return ip
+        return f"HTTP {r.status_code}"
+    except Exception as e:
+        return f"Error: {e}"
+
+
 def new_session_data(uid: int = 0) -> dict:
-    return {
+    sessid = f"u{uid}_{uuid.uuid4().hex[:6]}" if uid else uuid.uuid4().hex[:10]
+    sd = {
         "session":       requests.Session(),
         "session_id":    str(uuid.uuid4()),
         "csrf":          "",
@@ -70,7 +138,14 @@ def new_session_data(uid: int = 0) -> dict:
         "resend_wait":   DEFAULT_RESEND_WAIT,
         "status_msg_id": None,
         "loop_task":     None,
+        "proxy_mode":    "auto",
+        "proxy_sessid":  sessid,
+        "proxy_url":     _build_dataimpulse_url(sessid),
+        "proxy_label":   f"DataImpulse [{sessid}]",
+        "proxy_ip":      "",
     }
+    _apply_proxy(sd)
+    return sd
 
 
 def get_sd(uid: int) -> dict:
@@ -138,8 +213,8 @@ def _solve_2captcha() -> str:
         if r.get("status") != 1:
             return ""
         task_id = r["request"]
-        for _ in range(40):
-            time.sleep(5)
+        for _ in range(50):
+            time.sleep(3)
             res = requests.get(
                 f"https://2captcha.com/res.php?key={TWOCAPTCHA_KEY}"
                 f"&action=get&id={task_id}&json=1",
@@ -170,8 +245,8 @@ def _solve_capmonster() -> str:
         if r.get("errorId") != 0:
             return ""
         task_id = r["taskId"]
-        for _ in range(40):
-            time.sleep(4)
+        for _ in range(45):
+            time.sleep(2.5)
             res = requests.post("https://api.capmonster.cloud/getTaskResult", json={
                 "clientKey": CAPMONSTER_KEY,
                 "taskId":    task_id,
@@ -184,11 +259,12 @@ def _solve_capmonster() -> str:
 
 
 def _get_captcha_token() -> str:
-    tok = _solve_2captcha()
+    # Primary: CapMonster
+    tok = _solve_capmonster()
     if tok:
         return tok
-    # fallback
-    tok = _solve_capmonster()
+    # Fallback: 2Captcha
+    tok = _solve_2captcha()
     return tok or ""
 
 
@@ -335,12 +411,36 @@ def _main_menu_kb(sd: dict):
     rows = [
         [InlineKeyboardButton("➕ Add Numbers",    callback_data="add_numbers")],
         [InlineKeyboardButton("🧹 Clear Numbers",  callback_data="clear_numbers")],
-        [InlineKeyboardButton("⚙️ Settings",       callback_data="open_settings")],
+        [
+            InlineKeyboardButton("⚙️ Settings",   callback_data="open_settings"),
+            InlineKeyboardButton("🌐 Proxy / IP", callback_data="open_proxy"),
+        ],
         [InlineKeyboardButton("🔑 Change Account", callback_data="change_account")],
     ]
     if sd["numbers"]:
         rows.append([InlineKeyboardButton("⚡ START BLAST ⚡", callback_data="start_blast")])
     return InlineKeyboardMarkup(rows)
+
+
+def _proxy_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 New IP (Rotate)",       callback_data="proxy_rotate")],
+        [InlineKeyboardButton("✏️ Input Custom Proxy/IP", callback_data="proxy_input")],
+        [InlineKeyboardButton("🔍 Check Current IP",      callback_data="proxy_check")],
+        [InlineKeyboardButton("🚫 Disable Proxy",         callback_data="proxy_off")],
+        [InlineKeyboardButton("🔙 Back",                  callback_data="back_menu")],
+    ])
+
+
+def _proxy_status_text(sd: dict) -> str:
+    ip_line = f"\n🌍 <b>Live IP:</b> <code>{sd['proxy_ip']}</code>" if sd.get("proxy_ip") else ""
+    return (
+        f"🌐 <b>Proxy / IP Settings</b>\n\n"
+        f"📡 <b>Mode:</b> <code>{sd.get('proxy_mode', 'auto')}</code>\n"
+        f"🔗 <b>Active:</b> <code>{sd.get('proxy_label', 'Direct')}</code>"
+        f"{ip_line}\n\n"
+        f"<i>Each user gets a unique sticky IP automatically.</i>"
+    )
 
 
 def _extract_numbers(raw: str) -> list[str]:
@@ -573,11 +673,12 @@ async def _run_blast(context: ContextTypes.DEFAULT_TYPE, uid: int) -> None:
 async def _show_menu(bot, uid: int, chat_id: int, sd: dict) -> None:
     nums_line   = f"\n📋 <b>Numbers:</b> {len(sd['numbers'])}" if sd["numbers"] else ""
     email_line  = f"\n👤 <b>Account:</b> <code>{sd['email']}</code>" if sd["email"] else ""
+    proxy_line  = f"\n🌐 <b>Proxy:</b> <code>{sd.get('proxy_label', 'Direct')}</code>"
     config_line = f"\n⚙️ <b>Resends:</b> {sd['resend_count']}  |  ⏱ <b>Wait:</b> {sd['resend_wait']}s"
 
     await bot.send_message(
         chat_id=chat_id,
-        text=f"🎛 <b>Main Panel</b>{email_line}{nums_line}{config_line}\n\nChoose an action:",
+        text=f"🎛 <b>Main Panel</b>{email_line}{nums_line}{proxy_line}{config_line}\n\nChoose an action:",
         reply_markup=_main_menu_kb(sd),
         parse_mode="HTML",
     )
@@ -608,17 +709,39 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _show_menu(context.bot, uid, update.message.chat_id, sd)
         return
 
-    # Fresh login (preserve resend settings if already set)
+    # Fresh login (preserve custom proxy/settings if already set)
     old_rc = sd.get("resend_count", DEFAULT_RESEND_COUNT)
     old_rw = sd.get("resend_wait", DEFAULT_RESEND_WAIT)
+    old_pm = sd.get("proxy_mode")
+    old_pu = sd.get("proxy_url")
+    old_pl = sd.get("proxy_label")
+    old_ps = sd.get("proxy_sessid")
     user_sessions[uid] = new_session_data(uid)
     sd = get_sd(uid)
     sd["resend_count"] = old_rc
     sd["resend_wait"]  = old_rw
+    if old_pm == "custom" or old_pm == "off":
+        sd["proxy_mode"]   = old_pm
+        sd["proxy_url"]    = old_pu
+        sd["proxy_label"]  = old_pl
+        sd["proxy_sessid"] = old_ps
+        _apply_proxy(sd)
     sd["state"] = STATE_AWAIT_EMAIL
     await update.message.reply_text(
-        "🔐 <b>SimpleTexting OTP Bot</b>\n\n"
-        "Enter your <b>SimpleTexting Email:</b>",
+        f"🔐 <b>SimpleTexting OTP Bot</b>\n"
+        f"🌐 <b>Proxy:</b> <code>{sd['proxy_label']}</code>\n\n"
+        f"Enter your <b>SimpleTexting Email:</b>",
+        parse_mode="HTML",
+    )
+
+
+# ─── /proxy ────────────────────────────────────────────────────────────────────
+async def cmd_proxy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    sd  = get_sd(uid)
+    await update.message.reply_text(
+        _proxy_status_text(sd),
+        reply_markup=_proxy_kb(),
         parse_mode="HTML",
     )
 
@@ -645,7 +768,10 @@ async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 # ─── BUTTON HANDLER ────────────────────────────────────────────────────────────
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer()
+    try:
+        await query.answer()
+    except Exception:
+        pass
     uid  = update.effective_user.id
     sd   = get_sd(uid)
     data = query.data
@@ -715,6 +841,68 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     elif data == "back_menu":
         await _show_menu(context.bot, uid, query.message.chat_id, sd)
 
+    elif data == "open_proxy":
+        await query.message.reply_text(
+            _proxy_status_text(sd),
+            reply_markup=_proxy_kb(),
+            parse_mode="HTML",
+        )
+
+    elif data == "proxy_rotate":
+        new_sid = f"u{uid}_{uuid.uuid4().hex[:6]}"
+        sd["proxy_mode"]   = "auto"
+        sd["proxy_sessid"] = new_sid
+        sd["proxy_url"]    = _build_dataimpulse_url(new_sid)
+        sd["proxy_label"]  = f"DataImpulse [{new_sid}]"
+        sd["proxy_ip"]     = ""
+        _apply_proxy(sd)
+        loop = asyncio.get_event_loop()
+        ip = await loop.run_in_executor(EXECUTOR, lambda: _check_proxy_ip(sd))
+        await query.message.reply_text(
+            f"🔄 <b>New IP Assigned!</b>\n\n"
+            f"🔗 <b>Session:</b> <code>{sd['proxy_label']}</code>\n"
+            f"🌍 <b>Live IP:</b> <code>{ip}</code>",
+            reply_markup=_proxy_kb(),
+            parse_mode="HTML",
+        )
+
+    elif data == "proxy_check":
+        loop = asyncio.get_event_loop()
+        ip = await loop.run_in_executor(EXECUTOR, lambda: _check_proxy_ip(sd))
+        await query.message.reply_text(
+            f"🔍 <b>IP Check</b>\n\n"
+            f"🔗 <b>Proxy:</b> <code>{sd.get('proxy_label', 'Direct')}</code>\n"
+            f"🌍 <b>Live IP:</b> <code>{ip}</code>",
+            reply_markup=_proxy_kb(),
+            parse_mode="HTML",
+        )
+
+    elif data == "proxy_input":
+        sd["state"] = STATE_AWAIT_PROXY
+        await query.message.reply_text(
+            "✏️ <b>Send Proxy / IP</b>\n\n"
+            "Accepted formats:\n"
+            "• <code>host:port:user:pass</code>\n"
+            "• <code>user:pass@host:port</code>\n"
+            "• <code>http://user:pass@host:port</code>\n"
+            "• <code>host:port</code>\n"
+            "• Any tag e.g. <code>acc5</code> (auto DataImpulse sticky IP)\n"
+            "• <code>off</code> (disable proxy)",
+            parse_mode="HTML",
+        )
+
+    elif data == "proxy_off":
+        sd["proxy_mode"]  = "off"
+        sd["proxy_url"]   = None
+        sd["proxy_label"] = "Direct (No Proxy)"
+        sd["proxy_ip"]    = ""
+        _apply_proxy(sd)
+        await query.message.reply_text(
+            "🚫 <b>Proxy disabled.</b> Using direct server IP.",
+            reply_markup=_proxy_kb(),
+            parse_mode="HTML",
+        )
+
     elif data == "change_account":
         if sd.get("running"):
             await query.answer("⚠️ Stop the blast first!", show_alert=True)
@@ -723,8 +911,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         sd = get_sd(uid)
         sd["state"] = STATE_AWAIT_EMAIL
         await query.message.reply_text(
-            "🔑 <b>Re-Login</b>\n\n"
-            "Enter your <b>SimpleTexting Email:</b>",
+            f"🔑 <b>Re-Login</b>\n"
+            f"🌐 <b>Fresh IP:</b> <code>{sd['proxy_label']}</code>\n\n"
+            f"Enter your <b>SimpleTexting Email:</b>",
             parse_mode="HTML",
         )
 
@@ -780,6 +969,26 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await update.message.reply_text(f"✅ RESEND_WAIT set to <b>{val}s</b>", parse_mode="HTML")
         except Exception:
             await update.message.reply_text("❌ Send a number between 10 and 300.")
+        return
+
+    # ── Custom Proxy / IP input ───────────────────────────────────────────────
+    if sd["state"] == STATE_AWAIT_PROXY:
+        url, mode, label = _parse_proxy_input(text)
+        sd["proxy_mode"]  = mode
+        sd["proxy_url"]   = url
+        sd["proxy_label"] = label
+        sd["proxy_ip"]    = ""
+        sd["state"]       = STATE_IDLE
+        _apply_proxy(sd)
+        wait_msg = await update.message.reply_text("⏳ <i>Testing proxy IP…</i>", parse_mode="HTML")
+        ip = await loop.run_in_executor(EXECUTOR, lambda: _check_proxy_ip(sd))
+        await wait_msg.edit_text(
+            f"✅ <b>Proxy Updated!</b>\n\n"
+            f"🔗 <b>Proxy:</b> <code>{label}</code>\n"
+            f"🌍 <b>Live IP:</b> <code>{ip}</code>",
+            parse_mode="HTML",
+        )
+        await _show_menu(context.bot, uid, update.message.chat_id, sd)
         return
 
     # ── Login flow ────────────────────────────────────────────────────────────
@@ -876,14 +1085,24 @@ async def _post_init(app: Application) -> None:
     await app.bot.set_my_commands([
         BotCommand("start",    "Login / Main panel & restart"),
         BotCommand("settings", "Set RESEND_COUNT & RESEND_WAIT"),
+        BotCommand("proxy",    "Manage Proxy / Rotate IP / Check IP"),
     ])
 
 
 def main() -> None:
-    app = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .concurrent_updates(True)
+        .connection_pool_size(64)
+        .pool_timeout(30.0)
+        .post_init(_post_init)
+        .build()
+    )
 
     app.add_handler(CommandHandler("start",    cmd_start))
     app.add_handler(CommandHandler("settings", cmd_settings))
+    app.add_handler(CommandHandler("proxy",    cmd_proxy))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receive_text))
     app.add_handler(MessageHandler(filters.Document.ALL, receive_file))

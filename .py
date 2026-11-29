@@ -28,7 +28,7 @@ from telegram.ext import (
 )
 
 # ─── GLOBAL CONFIG ────────────────────────────────────────────────────────────
-BOT_TOKEN          = "9091255560:AAHoUyBg_HmaRpOi5uDUm5EgAAv-1tx8gbk"
+BOT_TOKEN          = "8956689994:AAFtzH3V3YxlelrCi9yXRRM4_3SjjuJzEU0"
 TWOCAPTCHA_KEY     = "98730eee20f06e46fb9c9501c0f63de3"
 CAPMONSTER_KEY     = "252d26181906e0d3a59acd795120e770"
 RECAPTCHA_SITE_KEY = "6LfSp-QZAAAAAE8zqBp7wjg1mrvwwZE8fNddtdaJ"
@@ -45,9 +45,8 @@ PROXY_PASS         = "6abbf76a6128772e"
 DEFAULT_RESEND_COUNT = 14
 DEFAULT_RESEND_WAIT  = 60   # seconds
 
-# Thread pool — enough threads so 10 concurrent users never block each other
-# (login captcha ~20s + http calls: 40 threads is plenty)
-EXECUTOR = ThreadPoolExecutor(max_workers=40)
+# Thread pool — enough threads so 10+ concurrent users never block each other
+EXECUTOR = ThreadPoolExecutor(max_workers=100)
 
 # ─── STATES ───────────────────────────────────────────────────────────────────
 STATE_IDLE            = "idle"
@@ -214,8 +213,8 @@ def _solve_2captcha() -> str:
         if r.get("status") != 1:
             return ""
         task_id = r["request"]
-        for _ in range(40):
-            time.sleep(5)
+        for _ in range(50):
+            time.sleep(3)
             res = requests.get(
                 f"https://2captcha.com/res.php?key={TWOCAPTCHA_KEY}"
                 f"&action=get&id={task_id}&json=1",
@@ -246,8 +245,8 @@ def _solve_capmonster() -> str:
         if r.get("errorId") != 0:
             return ""
         task_id = r["taskId"]
-        for _ in range(40):
-            time.sleep(4)
+        for _ in range(45):
+            time.sleep(2.5)
             res = requests.post("https://api.capmonster.cloud/getTaskResult", json={
                 "clientKey": CAPMONSTER_KEY,
                 "taskId":    task_id,
@@ -260,11 +259,12 @@ def _solve_capmonster() -> str:
 
 
 def _get_captcha_token() -> str:
-    tok = _solve_2captcha()
+    # Primary: CapMonster
+    tok = _solve_capmonster()
     if tok:
         return tok
-    # fallback
-    tok = _solve_capmonster()
+    # Fallback: 2Captcha
+    tok = _solve_2captcha()
     return tok or ""
 
 
@@ -768,7 +768,10 @@ async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 # ─── BUTTON HANDLER ────────────────────────────────────────────────────────────
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer()
+    try:
+        await query.answer()
+    except Exception:
+        pass
     uid  = update.effective_user.id
     sd   = get_sd(uid)
     data = query.data
@@ -1087,7 +1090,15 @@ async def _post_init(app: Application) -> None:
 
 
 def main() -> None:
-    app = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .concurrent_updates(True)
+        .connection_pool_size(64)
+        .pool_timeout(30.0)
+        .post_init(_post_init)
+        .build()
+    )
 
     app.add_handler(CommandHandler("start",    cmd_start))
     app.add_handler(CommandHandler("settings", cmd_settings))

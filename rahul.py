@@ -28,7 +28,7 @@ from telegram.ext import (
 )
 
 # ─── GLOBAL CONFIG ────────────────────────────────────────────────────────────
-BOT_TOKEN          = "8956689994:AAFtzH3V3YxlelrCi9yXRRM4_3SjjuJzEU0"
+BOT_TOKEN          = "9124631391:AAFKZPla00Hq9YfSeutq2JvGpqw3Ve9mMZg"
 TWOCAPTCHA_KEY     = "98730eee20f06e46fb9c9501c0f63de3"
 CAPMONSTER_KEY     = "252d26181906e0d3a59acd795120e770"
 RECAPTCHA_SITE_KEY = "6LfSp-QZAAAAAE8zqBp7wjg1mrvwwZE8fNddtdaJ"
@@ -270,28 +270,42 @@ def _get_captcha_token() -> str:
 
 # ─── ST API CALLS (all blocking — run in executor) ────────────────────────────
 def _do_login(sd: dict) -> tuple[bool, str]:
-    """Returns (success, detail_string)"""
-    token = _get_captcha_token()
-    if not token:
-        return False, "❌ Captcha solve failed (both 2Captcha + CapMonster)"
-    try:
-        r = sd["session"].post(
-            f"{BASE_URL}/auth-rest/login?discount=false",
-            headers=_build_headers(sd),
-            json={
-                "email":          sd["email"],
-                "password":       sd["password"],
-                "rememberMe":     True,
-                "recaptchaToken": token,
-            },
-            timeout=25,
-        )
-        _grab_cookies(sd, r)
-        if r.status_code == 200:
-            return True, "✅ Login OK (200)"
-        return False, f"❌ Login HTTP {r.status_code}: {r.text[:200]}"
-    except Exception as e:
-        return False, f"❌ Login exception: {e}"
+    """Returns (success, detail_string). Retries up to 3x on HTTP 418 with fresh tokens."""
+    last_err = "❌ Captcha solve failed (both CapMonster + 2Captcha)"
+    for attempt in range(1, 4):
+        token = _get_captcha_token()
+        if not token:
+            last_err = f"❌ Captcha solve failed (attempt {attempt}/3)"
+            continue
+        try:
+            r = sd["session"].post(
+                f"{BASE_URL}/auth-rest/login?discount=false",
+                headers=_build_headers(sd),
+                json={
+                    "email":          sd["email"],
+                    "password":       sd["password"],
+                    "rememberMe":     True,
+                    "recaptchaToken": token,
+                },
+                timeout=25,
+            )
+            _grab_cookies(sd, r)
+            if r.status_code == 200:
+                return True, f"✅ Login OK (200) [attempt {attempt}/3]"
+            last_err = f"❌ Login HTTP {r.status_code}: {r.text[:200]}"
+            if r.status_code == 418 and attempt < 3:
+                sd["session_id"] = str(uuid.uuid4())
+                sd["session"].cookies.clear()
+                time.sleep(1.5)
+                continue
+            return False, last_err
+        except Exception as e:
+            last_err = f"❌ Login exception: {e}"
+            if attempt < 3:
+                time.sleep(1.5)
+                continue
+            return False, last_err
+    return False, last_err
 
 
 def _get_csrf(sd: dict) -> str:

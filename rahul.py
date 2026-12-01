@@ -28,7 +28,7 @@ from telegram.ext import (
 )
 
 # ─── GLOBAL CONFIG ────────────────────────────────────────────────────────────
-BOT_TOKEN          = "8956689994:AAFtzH3V3YxlelrCi9yXRRM4_3SjjuJzEU0"
+BOT_TOKEN          = "9031934254:AAGeF9TobX4iEkmeyeiW276HYG1RHsamyk8"
 TWOCAPTCHA_KEY     = "98730eee20f06e46fb9c9501c0f63de3"
 CAPMONSTER_KEY     = "252d26181906e0d3a59acd795120e770"
 RECAPTCHA_SITE_KEY = "6LfSp-QZAAAAAE8zqBp7wjg1mrvwwZE8fNddtdaJ"
